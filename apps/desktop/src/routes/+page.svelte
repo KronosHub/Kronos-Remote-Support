@@ -585,6 +585,11 @@
   /** macOS, remote only: the virtual display's possible sizes and the one fixed (ADR 0065). */
   type VirtualSize = { sizes: [number, number][]; fixed: [number, number] | null };
   let virtualSize = $state<VirtualSize | null>(null);
+  /** macOS: the virtual display kept by a background process, also with the app closed (ADR 0079). */
+  type AlwaysOn = { supported: boolean; installed: boolean; running: boolean };
+  let alwaysOn = $state<AlwaysOn | null>(null);
+  let alwaysOnBusy = $state(false);
+  let alwaysOnError = $state("");
   /** Light, dark or as the system (remembered on this computer only). */
   type Theme = "system" | "light" | "dark";
   let theme = $state<Theme>(savedTheme());
@@ -1295,6 +1300,22 @@
     invoke<VirtualMonitor>("virtual_monitor_status").then((v) => (virtualMonitor = v));
     invoke<CliCommand>("cli_command_status").then((c) => (cliCommand = c));
     invoke<VirtualSize>("virtual_size").then((v) => (virtualSize = v));
+    if (isMac) invoke<AlwaysOn>("always_on_display").then((a) => (alwaysOn = a));
+  }
+
+  async function setAlwaysOn(enabled: boolean) {
+    alwaysOnBusy = true;
+    alwaysOnError = "";
+    try {
+      alwaysOn = await invoke<AlwaysOn>("set_always_on_display", { enabled });
+      addLog("info", enabled
+        ? "schermo virtuale sempre attivo, anche ad app chiusa"
+        : "schermo virtuale solo durante le connessioni");
+    } catch (e) {
+      alwaysOnError = String(e);
+    } finally {
+      alwaysOnBusy = false;
+    }
   }
 
   /** "Automatica" (null) or one of the sizes, as "1920x1080". */
@@ -1303,7 +1324,7 @@
     try {
       virtualSize = await invoke<VirtualSize>("set_virtual_size", { size });
       addLog("info", size
-        ? `schermo virtuale a ${size[0]}×${size[1]} dalla prossima connessione`
+        ? `schermo virtuale a ${size[0]}×${size[1]}`
         : "schermo virtuale alla dimensione della finestra di chi controlla");
     } catch (e) {
       addLog("error", String(e));
@@ -3711,7 +3732,28 @@
               onclick={() => setRemoteOnly(!remoteOnly)}><span></span></button>
           </div>
         {/if}
-        {#if isMac && remoteOnly && virtualSize && virtualSize.sizes.length > 0}
+        {#if isMac && alwaysOn?.supported}
+          <div class="pref">
+            <div class="pref-text">
+              <span class="pref-title">Schermo virtuale sempre attivo</span>
+              <span class="hint small">
+                Lo schermo virtuale resta acceso anche ad app chiusa e dopo il riavvio (parte all'accesso
+                dell'utente): il Mac ha sempre uno schermo vero, alla risoluzione scelta qui sotto.
+              </span>
+              {#if alwaysOn.installed && !alwaysOn.running}
+                <span class="error">Attivo ma lo schermo non c'è: prova a disattivarlo e riattivarlo.</span>
+              {/if}
+              {#if alwaysOnError}<span class="error">{alwaysOnError}</span>{/if}
+            </div>
+            <div class="pref-actions">
+              {#if alwaysOnBusy}<span class="spinner"></span>{/if}
+              <button type="button" class="switch" role="switch" aria-checked={alwaysOn.installed}
+                aria-label="Schermo virtuale sempre attivo" disabled={alwaysOnBusy}
+                onclick={() => setAlwaysOn(!alwaysOn?.installed)}><span></span></button>
+            </div>
+          </div>
+        {/if}
+        {#if isMac && (remoteOnly || alwaysOn?.installed) && virtualSize && virtualSize.sizes.length > 0}
           {@const fixed = virtualSize.fixed}
           <div class="pref column">
             <div class="pref-text">
@@ -3722,7 +3764,7 @@
                 {:else}
                   Automatica: si adatta alla finestra di chi controlla.
                 {/if}
-                Vale dalla prossima connessione.
+                Cambia subito, anche durante una connessione.
               </span>
             </div>
             <div class="size-grid" role="radiogroup" aria-labelledby="virtual-size-title">

@@ -4,7 +4,8 @@
 //! selector is checked first, so a macOS without it reports an error instead of crashing.
 //!
 //! The display exists while a [`VirtualDisplay`] is alive; sessions share one through
-//! [`shared`].
+//! [`shared`]. A display kept by the app's background process (always on, ADR 0079) is
+//! used instead of making one: it outlives the app.
 
 use std::ffi::{c_char, c_void};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -38,6 +39,12 @@ pub const SIZES: [(u32, u32); 10] = [
 const MAX_PIXELS: (u32, u32) = (2560, 1600);
 /// How long to wait for the new display to become capturable.
 const APPEAR_TIMEOUT: Duration = Duration::from_secs(5);
+/// Vendor and product id of every display made here ("KR").
+const VENDOR_PRODUCT: u32 = 0x4b52;
+/// Serial number of a display made for the sessions, gone when the app quits.
+const SESSION_SERIAL: u32 = 1;
+/// Serial number of the always-on display of the background process (ADR 0079).
+const ALWAYS_ON_SERIAL: u32 = 2;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -217,7 +224,8 @@ fn queue() -> *mut AnyObject {
 }
 
 pub struct VirtualDisplay {
-    _display: Retained<AnyObject>,
+    /// `None` for the always-on display of the background process, only used here.
+    display: Option<Retained<AnyObject>>,
     id: u32,
     /// The displays made to mirror this one by [`VirtualDisplay::take_over`].
     mirrored: Mutex<Vec<u32>>,
@@ -276,9 +284,49 @@ impl VirtualDisplay {
         Ok(())
     }
 
+    /// Whether this is the always-on display of the background process (ADR 0079), whose
+    /// size that process keeps as in the preferences.
+    pub fn is_always_on(&self) -> bool {
+        self.display.is_none()
+    }
+
     /// Creates a `WIDTH`×`HEIGHT` monitor and waits until it can be captured.
     pub fn create() -> Result<Self> {
-        let virtual_display = make()?;
+        Self::create_with((WIDTH, HEIGHT), SESSION_SERIAL)
+    }
+
+    /// The always-on display of the background process, starting at `size` (one of
+    /// [`SIZES`]): it lasts as long as that process (ADR 0079).
+    pub fn create_always_on(size: (u32, u32)) -> Result<Self> {
+        let size = if SIZES.contains(&size) {
+            size
+        } else {
+            (WIDTH, HEIGHT)
+        };
+        Self::create_with(size, ALWAYS_ON_SERIAL)
+    }
+
+    /// Sets a display made here to `size` (one of [`SIZES`]) for the login session: it
+    /// also becomes the mode it starts with. Not for one only used here.
+    pub fn set_size(&self, (width, height): (u32, u32)) -> Result<()> {
+        let Some(display) = &self.display else {
+            return Err(CaptureError::Backend(
+                "schermo virtuale di un altro processo".into(),
+            ));
+        };
+        // SAFETY: the selectors were checked when the display was made.
+        unsafe { apply_modes(display, (width, height))? };
+        let want = crate::resolution::Request {
+            width,
+            height,
+            scale: 1.0,
+        };
+        crate::resolution::set_for_session(self.id, want)?;
+        Ok(())
+    }
+
+    fn create_with(first: (u32, u32), serial: u32) -> Result<Self> {
+        let virtual_display = make(first, serial)?;
         let deadline = Instant::now() + APPEAR_TIMEOUT;
         while Instant::now() < deadline {
             if crate::displays().is_ok_and(|all| all.iter().any(|d| d.id == virtual_display.id)) {
@@ -331,9 +379,37 @@ pub fn shared() -> Result<Arc<VirtualDisplay>> {
     if let Some(display) = current.upgrade() {
         return Ok(display);
     }
-    let display = Arc::new(VirtualDisplay::create()?);
+    let display = Arc::new(match always_on() {
+        Some(id) => {
+            tracing::info!(id, "using the always-on virtual display");
+            VirtualDisplay {
+                display: None,
+                id,
+                mirrored: Mutex::new(Vec::new()),
+            }
+        }
+        None => VirtualDisplay::create()?,
+    });
     *current = Arc::downgrade(&display);
     Ok(display)
+}
+
+/// The always-on display of the app's background process (ADR 0079), if it is there now.
+pub fn always_on() -> Option<u32> {
+    display_list(true)?.into_iter().find(|&id| {
+        // SAFETY: plain queries on a listed display id.
+        unsafe {
+            CGDisplayVendorNumber(id) == VENDOR_PRODUCT
+                && CGDisplayModelNumber(id) == VENDOR_PRODUCT
+                && CGDisplaySerialNumber(id) == ALWAYS_ON_SERIAL
+        }
+    })
+}
+
+/// The always-on display, when it is the main one (the desktop and menu bar are there).
+pub fn always_on_main() -> Option<u32> {
+    // SAFETY: plain query.
+    always_on().filter(|&id| unsafe { CGMainDisplayID() } == id)
 }
 
 fn class(name: &std::ffi::CStr) -> Result<&'static AnyClass> {
@@ -356,7 +432,7 @@ fn check(object: &AnyObject, selector: Sel) -> Result<()> {
     }
 }
 
-fn make() -> Result<VirtualDisplay> {
+fn make(first: (u32, u32), serial: u32) -> Result<VirtualDisplay> {
     // SAFETY: each selector is checked with respondsToSelector: before the call, with the
     // argument types of the CoreGraphics declarations (unsigned int, double, CGSize, objects).
     unsafe {
@@ -388,9 +464,9 @@ fn make() -> Result<VirtualDisplay> {
             height: 296.0,
         };
         let _: () = msg_send![&descriptor, setSizeInMillimeters: size];
-        let _: () = msg_send![&descriptor, setProductID: 0x4b52u32];
-        let _: () = msg_send![&descriptor, setVendorID: 0x4b52u32];
-        let _: () = msg_send![&descriptor, setSerialNum: 1u32];
+        let _: () = msg_send![&descriptor, setProductID: VENDOR_PRODUCT];
+        let _: () = msg_send![&descriptor, setVendorID: VENDOR_PRODUCT];
+        let _: () = msg_send![&descriptor, setSerialNum: serial];
 
         let allocated: Allocated<AnyObject> = msg_send![class(c"CGVirtualDisplay")?, alloc];
         let display: Option<Retained<AnyObject>> =
@@ -400,14 +476,33 @@ fn make() -> Result<VirtualDisplay> {
         })?;
         check(&display, sel!(applySettings:))?;
         check(&display, sel!(displayID))?;
+        apply_modes(&display, first)?;
+        let id: u32 = msg_send![&display, displayID];
+        if id == 0 {
+            return Err(CaptureError::Backend("schermo virtuale senza id".into()));
+        }
+        Ok(VirtualDisplay {
+            display: Some(display),
+            id,
+            mirrored: Mutex::new(Vec::new()),
+        })
+    }
+}
 
+/// Gives the display every size of [`SIZES`], `first` being the one it has (or starts with).
+///
+/// # Safety
+/// `display` is a `CGVirtualDisplay` that answers `applySettings:`.
+unsafe fn apply_modes(display: &AnyObject, first: (u32, u32)) -> Result<()> {
+    // SAFETY: each selector is checked before the call.
+    unsafe {
         let settings: Retained<AnyObject> = msg_send![class(c"CGVirtualDisplaySettings")?, new];
         check(&settings, sel!(setHiDPI:))?;
         check(&settings, sel!(setModes:))?;
         // The first mode is the one it starts with.
         let mut modes = Vec::with_capacity(SIZES.len());
-        let others = SIZES.into_iter().filter(|&size| size != (WIDTH, HEIGHT));
-        for (width, height) in std::iter::once((WIDTH, HEIGHT)).chain(others) {
+        let others = SIZES.into_iter().filter(|&size| size != first);
+        for (width, height) in std::iter::once(first).chain(others) {
             let allocated: Allocated<AnyObject> = msg_send![class(c"CGVirtualDisplayMode")?, alloc];
             let mode: Option<Retained<AnyObject>> = msg_send![
                 allocated,
@@ -420,20 +515,12 @@ fn make() -> Result<VirtualDisplay> {
         let modes = NSArray::from_retained_slice(&modes);
         let _: () = msg_send![&settings, setHiDPI: 0u32];
         let _: () = msg_send![&settings, setModes: &*modes];
-        let applied: Bool = msg_send![&display, applySettings: &*settings];
+        let applied: Bool = msg_send![display, applySettings: &*settings];
         if !applied.as_bool() {
             return Err(CaptureError::Backend(
                 "macOS ha rifiutato le impostazioni dello schermo virtuale".into(),
             ));
         }
-        let id: u32 = msg_send![&display, displayID];
-        if id == 0 {
-            return Err(CaptureError::Backend("schermo virtuale senza id".into()));
-        }
-        Ok(VirtualDisplay {
-            _display: display,
-            id,
-            mirrored: Mutex::new(Vec::new()),
-        })
     }
+    Ok(())
 }

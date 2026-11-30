@@ -1,3 +1,4 @@
+mod always_on;
 mod cli;
 mod devices_file;
 mod logs;
@@ -637,6 +638,24 @@ fn set_virtual_size(
 }
 
 #[tauri::command]
+async fn always_on_display() -> always_on::AlwaysOn {
+    tauri::async_runtime::spawn_blocking(always_on::status)
+        .await
+        .unwrap_or(always_on::AlwaysOn {
+            supported: false,
+            installed: false,
+            running: false,
+        })
+}
+
+#[tauri::command]
+async fn set_always_on_display(enabled: bool) -> Result<always_on::AlwaysOn, String> {
+    tauri::async_runtime::spawn_blocking(move || always_on::set(enabled))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 fn host_permissions(service: State<'_, Service>) -> store::HostPermissions {
     service.host_permissions()
 }
@@ -855,6 +874,11 @@ pub fn run() {
             std::process::exit(cli::run(&args[2..]));
         }
     }
+    // macOS: the background process keeping the always-on virtual display (ADR 0079).
+    #[cfg(target_os = "macos")]
+    if std::env::args().nth(1).as_deref() == Some(always_on::ARG) {
+        std::process::exit(always_on::run());
+    }
     // Started by `kronos-remote`: quits when the command ends.
     let cli_owned = std::env::args().any(|a| a == cli::OWNED_ARG);
     // Windows helper modes, before any Tauri/window setup.
@@ -1039,6 +1063,9 @@ pub fn run() {
             init_logging(app.path().app_log_dir().ok());
             let data_dir = app.path().app_data_dir()?;
             let service = Service::start(app.handle().clone(), data_dir.clone())?;
+            // The always-on virtual display follows this version of the app (ADR 0079).
+            #[cfg(target_os = "macos")]
+            tauri::async_runtime::spawn_blocking(always_on::refresh);
             // Admin-windows (UAC) agent is opt-out: offer to install the service once, unless
             // the user declined before or it is already installed.
             #[cfg(windows)]
@@ -1171,6 +1198,8 @@ pub fn run() {
             set_remote_only,
             virtual_size,
             set_virtual_size,
+            always_on_display,
+            set_always_on_display,
             host_permissions,
             set_host_permissions,
             audio_supported,

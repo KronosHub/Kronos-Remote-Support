@@ -2,6 +2,12 @@
 
 Le note di ogni versione compaiono nell'app, in **Preferenze › Aggiornamenti**, quando la versione è disponibile.
 
+## 2.4.1 — 2026-11-30
+- **Risoluzione dello schermo virtuale cambiata subito**: sul Mac senza monitor la misura scelta nelle Preferenze
+  vale anche durante una connessione, senza disconnettersi.
+- **Schermo virtuale sempre attivo** (Mac senza monitor): resta acceso anche ad app chiusa e dopo il riavvio.
+  Si attiva da **Preferenze › Schermo**.
+
 ## 2.4.0 — 2026-11-27
 - **Comando da terminale `kronos-remote`**: in un terminale mostra l'ID e la password di questo computer e chiede lì
   se accettare chi si collega (s / n). Si aggancia all'app se è aperta, altrimenti la avvia nascosta e la chiude

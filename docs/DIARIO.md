@@ -893,3 +893,12 @@
 
 - Segnalazione: con un partner Windows il cursore non si vedeva. Windows dà il puntatore per nascosto senza mouse
   collegato; l'host mandava `none`. Ora freccia dall'host e `none` → `default` nel viewer (ADR 0077, aggiornamento).
+
+## 2026-11-30 — Risoluzione immediata e schermo virtuale sempre attivo (Mac)
+- Richiesta: il cambio di risoluzione dello schermo virtuale costringeva a disconnettersi; lo schermo virtuale
+  dovrebbe restare anche ad app chiusa. Era la risoluzione fissa delle Preferenze (ADR 0065), letta solo
+  all'inizio della sessione; lo schermo `CGVirtualDisplay` muore con il processo.
+- Fatto: comando `VirtualSize` alle sessioni; processo di sfondo `--virtual-display` avviato da un LaunchAgent,
+  interruttore nelle Preferenze (ADR 0079). Un driver DriverKit vero richiederebbe un entitlement di Apple.
+- Prove con l'esempio `always_on`: creazione, ridimensionamento al volo, riconoscimento da un altro processo,
+  ripristino dopo un cambio da un altro processo. Interruttore e LaunchAgent da provare sul Mac mini.

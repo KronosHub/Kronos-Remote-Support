@@ -1102,6 +1102,10 @@ impl Service {
             .set_virtual_size(size)
             .map_err(|e| format!("impossibile salvare l'impostazione: {e}"))?;
         tracing::info!(?size, "virtual display size");
+        // The sessions sharing the virtual display take it now (ADR 0079).
+        for host in self.shared.hosting.lock().unwrap().values() {
+            let _ = host.commands.send(HostCommand::VirtualSize(size));
+        }
         Ok(self.virtual_size())
     }
 

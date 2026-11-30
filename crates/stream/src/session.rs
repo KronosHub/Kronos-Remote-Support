@@ -235,6 +235,9 @@ pub enum HostCommand {
     },
     /// The person at this computer wants its own resolution back now.
     RestoreResolution,
+    /// The size of the virtual display was changed in the preferences (`None`: it follows
+    /// the viewer's window): applied now, not from the next session (ADR 0079).
+    VirtualSize(Option<(u32, u32)>),
 }
 
 /// Host: streams until the viewer leaves, the channel closes or `Stop` arrives.
@@ -243,7 +246,7 @@ pub async fn serve_host(
     files: tokio::sync::oneshot::Receiver<Arc<dyn DataChannel>>,
     audio: tokio::sync::oneshot::Receiver<Arc<dyn DataChannel>>,
     video: Arc<VideoSender>,
-    config: StreamConfig,
+    mut config: StreamConfig,
     mut commands: mpsc::UnboundedReceiver<HostCommand>,
     mut on_event: impl FnMut(HostEvent),
 ) {
@@ -689,6 +692,27 @@ pub async fn serve_host(
                         send_modes(&channel, display, allowed, user.filter(|_| restored)).await;
                     }
                 }
+                Some(HostCommand::VirtualSize(size)) => {
+                    config.virtual_size = size;
+                    let Some(display) = handle.as_ref().map(|h| h.display_id) else { continue };
+                    if !virtual_screen_shared(&screen_keeper, display) {
+                        continue;
+                    }
+                    if let Some(size) = size {
+                        // A size a viewer chose gives way to the one of the preferences.
+                        if display_resize.release().await {
+                            on_event(HostEvent::Resolution(None));
+                        }
+                        if fit_virtual_size(&screen_keeper, size).await {
+                            restart_at = Some(tokio::time::Instant::now() + RESIZE_SETTLE);
+                        }
+                    } else if config.resize_display && capture::resolution::SUPPORTED {
+                        // The viewer may fit it to its window again.
+                        send(&channel, &ControlMsg::ResolutionAdjustable).await;
+                    }
+                    let allowed = may_set_resolution(&config, &screen_keeper);
+                    send_modes(&channel, display, allowed, None).await;
+                }
                 Some(HostCommand::End { reason, reconnect }) => {
                     send_goodbye(&channel, &reason, false, reconnect).await;
                     break reason;
@@ -1086,32 +1110,15 @@ async fn ensure_screen(config: &StreamConfig, keeper: &mut Option<VirtualScreen>
                 tracing::warn!("virtual display not made the main one: {e}");
                 return Err(e);
             }
-            if let Some((width, height)) = size {
+            if let Some(size) = size {
                 // Also when the display already existed, set to another size by a viewer.
-                let want = capture::resolution::Request {
-                    width,
-                    height,
-                    scale: 1.0,
-                };
-                match capture::resolution::set(screen.id(), want) {
-                    Ok(Some(_)) => {
-                        // macOS applies the mode a moment later: capture once it has.
-                        let deadline = Instant::now() + WAKE_TIMEOUT;
-                        let applied = || {
-                            capture::displays().is_ok_and(|all| {
-                                all.iter().any(|d| d.id == screen.id() && d.width == width)
-                            })
-                        };
-                        while !applied() && Instant::now() < deadline {
-                            std::thread::sleep(Duration::from_millis(100));
-                        }
-                        tracing::info!(width, height, "virtual display at the size chosen");
-                    }
-                    Ok(None) => {}
-                    Err(e) => tracing::warn!("virtual display size not set: {e}"),
-                }
+                set_virtual_size(&screen, size);
             }
             return Ok(Some(screen));
+        }
+        // The always-on display of the background process holds the desktop (ADR 0079).
+        if virtual_display::always_on_main().is_some() {
+            return virtual_display::shared().map(Some);
         }
         let mut state = monitors();
         if state == Monitors::Asleep {
@@ -1144,6 +1151,74 @@ async fn ensure_screen(config: &StreamConfig, keeper: &mut Option<VirtualScreen>
     }
 }
 
+/// macOS: brings the virtual display to `(width, height)` and waits (a few seconds at most)
+/// until macOS has applied it, so the capture starts at that size. The always-on display of
+/// the background process is resized by that process, which follows the preferences (ADR
+/// 0079): here it is only waited for. False when it already had that size (or cannot have
+/// it): no need to start the capture again.
+#[cfg(target_os = "macos")]
+fn set_virtual_size(screen: &VirtualScreen, (width, height): (u32, u32)) -> bool {
+    let applied = || {
+        capture::displays()
+            .is_ok_and(|all| all.iter().any(|d| d.id == screen.id() && d.width == width))
+    };
+    if applied() {
+        return false;
+    }
+    if !screen.is_always_on() {
+        let want = capture::resolution::Request {
+            width,
+            height,
+            scale: 1.0,
+        };
+        match capture::resolution::set(screen.id(), want) {
+            Ok(Some(_)) => {}
+            Ok(None) => return false,
+            Err(e) => {
+                tracing::warn!("virtual display size not set: {e}");
+                return false;
+            }
+        }
+    }
+    // macOS applies the mode a moment later: capture once it has.
+    let deadline = Instant::now() + WAKE_TIMEOUT;
+    while !applied() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let done = applied();
+    tracing::info!(width, height, done, "virtual display at the size chosen");
+    // Not applied yet: the capture starts again anyway, it notices a later change by itself.
+    true
+}
+
+/// Whether the screen being shared is the session's virtual display.
+#[cfg(target_os = "macos")]
+fn virtual_screen_shared(keeper: &Option<VirtualScreen>, display: u32) -> bool {
+    keeper.as_ref().is_some_and(|screen| screen.id() == display)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn virtual_screen_shared(_keeper: &Option<VirtualScreen>, _display: u32) -> bool {
+    false
+}
+
+/// Sets the shared virtual display to `size` off the runtime; true when the capture should
+/// start again.
+#[cfg(target_os = "macos")]
+async fn fit_virtual_size(keeper: &Option<VirtualScreen>, size: (u32, u32)) -> bool {
+    let Some(screen) = keeper.clone() else {
+        return false;
+    };
+    tokio::task::spawn_blocking(move || set_virtual_size(&screen, size))
+        .await
+        .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+async fn fit_virtual_size(_keeper: &Option<VirtualScreen>, _size: (u32, u32)) -> bool {
+    false
+}
+
 /// The shared screen is a virtual display whose size the preferences fix (ADR 0065): the
 /// viewer may not change it.
 fn fixed_size(config: &StreamConfig, keeper: &Option<VirtualScreen>) -> bool {
@@ -1155,11 +1230,12 @@ async fn ensure_screen(_config: &StreamConfig, _keeper: &mut Option<VirtualScree
 
 /// macOS: true when the session shares a virtual screen but a real monitor is on again
 /// (woken up late, or plugged in): the virtual one should go, so the capture moves there.
-/// Not for a Mac used only remotely, whose virtual display stays for the whole session.
+/// Not for a Mac used only remotely, whose virtual display stays for the whole session, nor
+/// for the always-on display (ADR 0079), there with or without monitors.
 #[cfg(target_os = "macos")]
 async fn monitor_back(config: &StreamConfig, keeper: &Option<VirtualScreen>) -> bool {
     use capture::virtual_display::{Monitors, monitors};
-    keeper.is_some()
+    keeper.as_ref().is_some_and(|screen| !screen.is_always_on())
         && !config.resize_display
         && tokio::task::spawn_blocking(|| monitors() == Monitors::On)
             .await

@@ -80,6 +80,13 @@ pub fn restore_all() -> Result<()> {
     platform::restore_all()
 }
 
+/// macOS: like [`set`], but the mode lasts for the login session instead of until this app
+/// quits. For the process that keeps the always-on virtual display (ADR 0079).
+#[cfg(target_os = "macos")]
+pub fn set_for_session(display_id: u32, want: Request) -> Result<Option<(u32, u32)>> {
+    platform::set_scoped(display_id, want, platform::CONFIGURE_FOR_SESSION)
+}
+
 /// Smallest mode worth offering, in points: below it the desktop no longer fits.
 const MIN_POINTS: (u32, u32) = (1024, 600);
 
@@ -319,6 +326,8 @@ mod platform {
 
     /// `kCGConfigureForAppOnly`: undone when the app quits.
     const CONFIGURE_FOR_APP_ONLY: u32 = 0;
+    /// `kCGConfigureForSession`: kept until logout.
+    pub const CONFIGURE_FOR_SESSION: u32 = 1;
 
     fn describe(mode: CFTypeRef) -> Mode {
         unsafe {
@@ -386,6 +395,10 @@ mod platform {
     }
 
     pub fn set(display_id: u32, want: Request) -> Result<Option<(u32, u32)>> {
+        set_scoped(display_id, want, CONFIGURE_FOR_APP_ONLY)
+    }
+
+    pub fn set_scoped(display_id: u32, want: Request, scope: u32) -> Result<Option<(u32, u32)>> {
         unsafe {
             let current = CGDisplayCopyDisplayMode(display_id);
             if current.is_null() {
@@ -405,7 +418,7 @@ mod platform {
                         != (current_mode.width, current_mode.height, current_mode.scale) =>
                 {
                     let handle = handles[modes.iter().position(|m| *m == chosen).unwrap()];
-                    apply(display_id, handle).map(|()| Some((chosen.width, chosen.height)))
+                    apply(display_id, handle, scope).map(|()| Some((chosen.width, chosen.height)))
                 }
                 _ => Ok(None),
             };
@@ -415,7 +428,7 @@ mod platform {
         }
     }
 
-    unsafe fn apply(display_id: u32, mode: CFTypeRef) -> Result<()> {
+    unsafe fn apply(display_id: u32, mode: CFTypeRef, scope: u32) -> Result<()> {
         unsafe {
             let mut config: CFTypeRef = std::ptr::null();
             if CGBeginDisplayConfiguration(&mut config) != 0 {
@@ -431,7 +444,7 @@ mod platform {
                     "modalità rifiutata (codice {status})"
                 )));
             }
-            match CGCompleteDisplayConfiguration(config, CONFIGURE_FOR_APP_ONLY) {
+            match CGCompleteDisplayConfiguration(config, scope) {
                 0 => Ok(()),
                 status => Err(CaptureError::Backend(format!(
                     "modalità non applicata (codice {status})"
