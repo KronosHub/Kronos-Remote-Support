@@ -2,6 +2,11 @@
 
 Le note di ogni versione compaiono nell'app, in **Preferenze › Aggiornamenti**, quando la versione è disponibile.
 
+## 2.4.2 — 2026-11-30
+- **Collegarsi a un altro computer dal terminale**: `kronos-remote connect <ID o nome>` apre lo schermo del partner
+  nella solita finestra. Chiede la password senza mostrarla (`--personale` per la password personale); per un
+  dispositivo salvato basta il nome. Nella modalità testo c'è il comando `c`.
+
 ## 2.4.1 — 2026-11-30
 - **Risoluzione dello schermo virtuale cambiata subito**: sul Mac senza monitor la misura scelta nelle Preferenze
   vale anche durante una connessione, senza disconnettersi.

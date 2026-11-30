@@ -38,6 +38,8 @@ pub(crate) const COMMAND_NAME: &str = "kronos-remote";
 const CONTROL_FILE: &str = "cli.json";
 /// How long the command waits for an app it started.
 const START_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long `connect` waits for the session, approval by the partner included.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(90);
 
 #[derive(Serialize, Deserialize)]
 struct Control {
@@ -63,6 +65,13 @@ enum Request {
     /// macOS: "Computer usato solo da remoto", the virtual screen as the main one (ADR 0064).
     RemoteOnly {
         enabled: bool,
+    },
+    /// Opens a session to another computer, in its own viewer window (ADR 0080): by id or
+    /// saved device name; an empty password for a saved device.
+    Connect {
+        target: String,
+        password: String,
+        personal: bool,
     },
 }
 
@@ -100,7 +109,10 @@ pub(crate) fn publish(event: &UiEvent) {
         UiEvent::HostingEnded { session, .. } => {
             HOSTING.lock().unwrap().retain(|h| h.0 != *session)
         }
-        UiEvent::Status(_) | UiEvent::Log { .. } => {}
+        UiEvent::Status(_)
+        | UiEvent::Log { .. }
+        | UiEvent::ViewOpened { .. }
+        | UiEvent::ViewClosed { .. } => {}
         _ => return,
     }
     if attached()
@@ -218,7 +230,16 @@ async fn hello(app: &AppHandle) -> Value {
         .map(|(session, peer)| json!({ "session": session, "peer": peer }))
         .collect();
     let monitor = crate::virtual_monitor::virtual_monitor_status(app.clone()).await;
+    // Saved devices one can connect to without a password (no secrets here).
+    let devices: Vec<Value> = app
+        .state::<Service>()
+        .saved_devices()
+        .into_iter()
+        .filter(|d| !d.secret.is_empty())
+        .map(|d| json!({ "id": d.id, "name": d.name }))
+        .collect();
     json!({
+        "devices": devices,
         "kind": "hello",
         "version": app.package_info().version.to_string(),
         "os": std::env::consts::OS,
@@ -264,6 +285,18 @@ fn handle(app: &AppHandle, request: Request, replies: &mpsc::UnboundedSender<Val
                 });
             });
         }
+        Request::Connect {
+            target,
+            password,
+            personal,
+        } => {
+            let result = connect_to(app, &service, &target, &password, personal);
+            let _ = replies.send(match result {
+                Ok((peer, true)) => json!({ "kind": "connect", "peer": peer }),
+                Ok((peer, false)) => json!({ "kind": "connect", "peer": peer, "existing": true }),
+                Err(error) => json!({ "kind": "connect", "error": error }),
+            });
+        }
         Request::RemoteOnly { enabled } => {
             let app = app.clone();
             let replies = replies.clone();
@@ -278,6 +311,34 @@ fn handle(app: &AppHandle, request: Request, replies: &mpsc::UnboundedSender<Val
     }
 }
 
+/// A saved device by name (any case) or id, else `target` as an id with `password`. The
+/// partner's id and whether a new session was started (false: its window came forward).
+fn connect_to(
+    app: &AppHandle,
+    service: &Service,
+    target: &str,
+    password: &str,
+    personal: bool,
+) -> Result<(String, bool), String> {
+    let digits: String = target.chars().filter(|c| !c.is_whitespace()).collect();
+    let saved = service
+        .saved_devices()
+        .into_iter()
+        .find(|d| d.name.trim().eq_ignore_ascii_case(target.trim()) || d.id == digits);
+    match saved {
+        Some(device) if password.is_empty() && !device.secret.is_empty() => {
+            crate::start_connect_device(app, service, &device.id).map(|new| (device.id, new))
+        }
+        Some(device) => crate::start_connect(app, service, &device.id, password, personal, None)
+            .map(|new| (device.id, new)),
+        None if password.is_empty() => Err(format!(
+            "{target}: nessun dispositivo salvato con questo nome; per un ID serve la password"
+        )),
+        None => crate::start_connect(app, service, &digits, password, personal, None)
+            .map(|new| (digits, new)),
+    }
+}
+
 // ---------------------------------------------------------------------------------------
 // The command in the terminal.
 
@@ -289,17 +350,39 @@ pub(crate) fn run(args: &[String]) -> i32 {
         println!("{}", usage());
         return 0;
     }
-    if let Some(other) = args.iter().find(|a| !a.is_empty()) {
-        eprintln!("Opzione sconosciuta: {other}\n\n{}", usage());
-        return 2;
-    }
+    let args: Vec<&str> = args
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.is_empty())
+        .collect();
+    let outgoing = match args.as_slice() {
+        [] => None,
+        ["connect" | "collega", rest @ ..] => {
+            let personal = rest.iter().any(|a| matches!(*a, "-p" | "--personale"));
+            let words: Vec<&str> = rest
+                .iter()
+                .copied()
+                .filter(|a| !a.starts_with('-'))
+                .collect();
+            if words.is_empty() {
+                eprintln!("Manca l'ID o il nome del dispositivo.\n\n{}", usage());
+                return 2;
+            }
+            Some((words.join(" "), personal))
+        }
+        [other, ..] => {
+            eprintln!("Opzione sconosciuta: {other}\n\n{}", usage());
+            return 2;
+        }
+    };
     let Some(control) = control_path() else {
         eprintln!("Cartella dei dati dell'app non trovata.");
         return 1;
     };
     let connection = match connect(&control) {
         Some(connection) => connection,
-        None => match start_app(&control) {
+        // To connect elsewhere the app stays open afterwards (the viewer window is its own).
+        None => match start_app(&control, outgoing.is_none()) {
             Ok(connection) => connection,
             Err(message) => {
                 eprintln!("{message}");
@@ -307,13 +390,134 @@ pub(crate) fn run(args: &[String]) -> i32 {
             }
         },
     };
-    Terminal::new(connection).run()
+    match outgoing {
+        Some((target, personal)) => connect_once(connection, &target, personal),
+        None => Terminal::new(connection).run(),
+    }
+}
+
+/// The password for `target`, asked without echo; empty for a saved device (its personal
+/// password is remembered). `None`: nothing typed.
+fn ask_password(hello: &Value, target: &str, personal: bool) -> Option<String> {
+    let digits: String = target.chars().filter(|c| !c.is_whitespace()).collect();
+    let saved = hello["devices"].as_array().into_iter().flatten().find(|d| {
+        d["name"]
+            .as_str()
+            .is_some_and(|n| n.trim().eq_ignore_ascii_case(target.trim()))
+            || d["id"].as_str() == Some(digits.as_str())
+    });
+    if let Some(device) = saved
+        && !personal
+    {
+        println!(
+            "Dispositivo salvato: {} ({}).",
+            device["name"].as_str().unwrap_or("?"),
+            device["id"].as_str().unwrap_or("?")
+        );
+        return Some(String::new());
+    }
+    let prompt = if personal {
+        "Password personale del partner: "
+    } else {
+        "Password del partner: "
+    };
+    // From a terminal without echo; from a pipe (scripts) the first line.
+    let password = if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        rpassword::prompt_password(prompt).ok()?
+    } else {
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).ok()?;
+        line
+    };
+    let password = password.trim().to_owned();
+    (!password.is_empty()).then_some(password)
+}
+
+/// An id without the spaces it is shown with.
+fn digits(id: &str) -> String {
+    id.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+/// `kronos-remote connect`: opens the session (its window appears) and returns once it is
+/// open or has failed; the app stays open with the session.
+fn connect_once(connection: Connection, target: &str, personal: bool) -> i32 {
+    let Some(password) = ask_password(&connection.hello, target, personal) else {
+        eprintln!("Nessuna password: collegamento annullato.");
+        return 1;
+    };
+    let mut stream = connection.stream;
+    let request = Request::Connect {
+        target: target.to_owned(),
+        password,
+        personal,
+    };
+    let mut line = serde_json::to_string(&request).unwrap_or_default();
+    line.push('\n');
+    if stream.write_all(line.as_bytes()).is_err() {
+        eprintln!("Collegamento con l'app perso.");
+        return 1;
+    }
+    println!("Collegamento a {target}...");
+    let _ = stream.set_read_timeout(Some(CONNECT_TIMEOUT));
+    let mut partner = None::<String>;
+    for line in connection.reader.lines() {
+        let Ok(line) = line else {
+            eprintln!("Nessuna risposta: guarda la finestra di Kronos Remote Support.");
+            return 1;
+        };
+        let Ok(message) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        match message["kind"].as_str().unwrap_or("") {
+            "connect" => {
+                if let Some(error) = message["error"].as_str() {
+                    eprintln!("Collegamento non riuscito: {error}");
+                    return 1;
+                }
+                if message["existing"] == true {
+                    println!("Già collegato: la sua finestra è in primo piano.");
+                    return 0;
+                }
+                partner = message["peer"].as_str().map(str::to_owned);
+            }
+            "view_opened"
+                if partner.is_none()
+                    || message["peer"].as_str().map(digits) == partner.as_deref().map(digits) =>
+            {
+                let peer = message["peer"].as_str().unwrap_or(target);
+                let name = message["peer_name"]
+                    .as_str()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                println!(
+                    "● Collegato a {peer}{name}: lo schermo è nella finestra che si è aperta."
+                );
+                return 0;
+            }
+            "view_closed" => {
+                let reason = message["reason"].as_str().unwrap_or("sessione chiusa");
+                eprintln!("Collegamento chiuso: {reason}");
+                return 1;
+            }
+            "log" => {
+                let text = message["message"].as_str().unwrap_or("");
+                if message["level"] == "error" {
+                    eprintln!("Collegamento non riuscito: {text}");
+                    return 1;
+                }
+                println!("  · {text}");
+            }
+            _ => {}
+        }
+    }
+    eprintln!("L'app si è chiusa.");
+    1
 }
 
 fn usage() -> String {
     format!(
         "Kronos Remote Support in modalità testo.\n\n\
-         Uso: {COMMAND_NAME}\n\n\
+         Uso: {COMMAND_NAME}\n     {COMMAND_NAME} connect <ID o nome> [--personale]\n\n\
          Mostra l'ID e la password di questo computer e chiede qui se accettare chi si collega.\n\
          Se l'app è aperta si aggancia a lei; altrimenti la avvia nascosta e la chiude all'uscita.\n\n\
          Comandi mentre gira:\n  \
@@ -323,7 +527,10 @@ fn usage() -> String {
          d       disconnetti chi è collegato\n  \
          m       monitor virtuale: su Windows lo installa o lo rimuove, sul Mac usa lo schermo\n          \
          virtuale come principale (\"Computer usato solo da remoto\")\n  \
-         q       esci"
+         c       collegati a un altro computer: c <ID o nome> [p] (p: password personale)\n  \
+         q       esci\n\n\
+         connect apre lo schermo di un altro computer in una finestra: chiede la password\n\
+         (temporanea, o personale con --personale), non serve per un dispositivo salvato."
     )
 }
 
@@ -362,13 +569,14 @@ fn connect(control: &Path) -> Option<Connection> {
     })
 }
 
-/// Starts the app hidden, owned by this command, and connects to it.
-fn start_app(control: &Path) -> Result<Connection, String> {
+/// Starts the app hidden and connects to it; `owned`: it quits when this command does.
+fn start_app(control: &Path, owned: bool) -> Result<Connection, String> {
     println!("Avvio di Kronos Remote Support...");
     let exe = std::env::current_exe().map_err(|e| format!("Percorso dell'app: {e}"))?;
     let mut command = std::process::Command::new(exe);
     command
-        .args([crate::HIDDEN_ARG, OWNED_ARG])
+        .arg(crate::HIDDEN_ARG)
+        .args(owned.then_some(OWNED_ARG))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
@@ -443,9 +651,13 @@ impl Terminal {
             println!("\nKronos Remote Support si è chiuso.");
             std::process::exit(0);
         });
-        let stdin = std::io::stdin();
-        for line in stdin.lock().lines() {
-            let Ok(line) = line else { break };
+        // Line by line without holding stdin: "c" may read the password from it.
+        loop {
+            let mut line = String::new();
+            match std::io::stdin().read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
             if !self.on_input(line.trim()) {
                 return 0;
             }
@@ -549,8 +761,30 @@ impl Terminal {
             }
             return true;
         }
+        if let Some(rest) = input.strip_prefix("c ") {
+            drop(state);
+            let mut words: Vec<&str> = rest.split_whitespace().collect();
+            let personal = words.len() > 1 && words.last() == Some(&"p");
+            if personal {
+                words.pop();
+            }
+            let target = words.join(" ");
+            match ask_password(&self.hello, &target, personal) {
+                Some(password) => {
+                    println!("Collegamento a {target}...");
+                    self.send(&Request::Connect {
+                        target,
+                        password,
+                        personal,
+                    });
+                }
+                None => println!("Nessuna password: collegamento annullato."),
+            }
+            return true;
+        }
         match input.as_str() {
             "" => {}
+            "c" => println!("Uso: c <ID o nome> [p]   (p: password personale del partner)"),
             "q" | "quit" | "esci" => return false,
             "p" => {
                 drop(state);
@@ -612,7 +846,8 @@ impl Terminal {
 }
 
 fn commands_hint(state: &State) -> String {
-    let mut hint = String::from("Comandi: p nuova password · i mostra ID · d disconnetti");
+    let mut hint =
+        String::from("Comandi: c collegati · p nuova password · i mostra ID · d disconnetti");
     if state.monitor_supported || state.mac {
         hint.push_str(" · m monitor virtuale");
     }
@@ -716,6 +951,21 @@ fn on_message(state: &Mutex<State>, message: &Value) {
             println!("○ {peer} si è scollegato dopo {}.", duration(secs));
             let session = message["session"].as_u64();
             state.hosting.retain(|h| Some(h.0) != session);
+        }
+        "connect" => {
+            if let Some(error) = message["error"].as_str() {
+                println!("Collegamento non riuscito: {error}");
+            } else if message["existing"] == true {
+                println!("Già collegato: la sua finestra è in primo piano.");
+            }
+        }
+        "view_opened" => {
+            let peer = message["peer"].as_str().unwrap_or("?");
+            println!("● Collegato a {peer}: lo schermo è nella finestra che si è aperta.");
+        }
+        "view_closed" => {
+            let reason = message["reason"].as_str().unwrap_or("sessione chiusa");
+            println!("○ Collegamento verso l'altro computer chiuso: {reason}.");
         }
         "log" => {
             if let Some(text) = message["message"].as_str() {

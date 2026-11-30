@@ -902,3 +902,6 @@
   interruttore nelle Preferenze (ADR 0079). Un driver DriverKit vero richiederebbe un entitlement di Apple.
 - Prove con l'esempio `always_on`: creazione, ridimensionamento al volo, riconoscimento da un altro processo,
   ripristino dopo un cambio da un altro processo. Interruttore e LaunchAgent da provare sul Mac mini.
+- Richiesta: aprire un collegamento verso un'altra macchina dalla CLI. `kronos-remote connect` e `c` (ADR 0080).
+  Provato con due copie di prova: trovati e corretti l'ID confrontato con gli spazi ("327 551 921") e stdin bloccato
+  dal ciclo interattivo quando `c` legge la password da una pipe.

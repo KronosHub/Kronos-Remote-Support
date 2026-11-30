@@ -1,6 +1,6 @@
 [package]
 name = "desktop-remoto"
-version = "2.4.1"
+version = "2.4.2"
 description = "Desktop Remoto: remote desktop client and host"
 edition.workspace = true
 license.workspace = true
@@ -46,3 +46,4 @@ capture.workspace = true
 dirs = "7"
 # "Scarica i log": the log files in one zip.
 zip = { version = "4", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+rpassword = "7"

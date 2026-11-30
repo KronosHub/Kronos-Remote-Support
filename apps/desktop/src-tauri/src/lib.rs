@@ -123,8 +123,20 @@ async fn connect_to(
     personal: bool,
     save_as: Option<String>,
 ) -> Result<bool, String> {
-    let target = parse_target(&service, &target)?;
-    if show_existing_view(&app, &service, &target) {
+    start_connect(&app, &service, &target, &password, personal, save_as)
+}
+
+/// `connect_to`, also for the text mode (ADR 0080).
+pub(crate) fn start_connect(
+    app: &AppHandle,
+    service: &Service,
+    target: &str,
+    password: &str,
+    personal: bool,
+    save_as: Option<String>,
+) -> Result<bool, String> {
+    let target = parse_target(service, target)?;
+    if show_existing_view(app, service, &target) {
         return Ok(false);
     }
     if personal {
@@ -135,10 +147,10 @@ async fn connect_to(
             .map(|n| n.trim().to_owned())
             .filter(|n| !n.is_empty());
         return service
-            .connect_personal(target, &password, save_as)
+            .connect_personal(target, password, save_as)
             .map(|()| true);
     }
-    let password = transport::normalize_password(&password);
+    let password = transport::normalize_password(password);
     if password.is_empty() || !password.chars().all(|c| c.is_ascii_alphanumeric()) {
         return Err("password non valida: solo lettere minuscole e cifre".into());
     }
@@ -189,16 +201,25 @@ fn set_lan_name(
 
 #[tauri::command]
 fn connect_device(app: AppHandle, service: State<'_, Service>, id: String) -> Result<bool, String> {
+    start_connect_device(&app, &service, &id)
+}
+
+/// `connect_device`, also for the text mode (ADR 0080).
+pub(crate) fn start_connect_device(
+    app: &AppHandle,
+    service: &Service,
+    id: &str,
+) -> Result<bool, String> {
     if let Ok(target) = id
         .chars()
         .filter(|c| !c.is_whitespace())
         .collect::<String>()
         .parse()
-        && show_existing_view(&app, &service, &target)
+        && show_existing_view(app, service, &target)
     {
         return Ok(false);
     }
-    service.connect_device(&id).map(|()| true)
+    service.connect_device(id).map(|()| true)
 }
 
 #[tauri::command]

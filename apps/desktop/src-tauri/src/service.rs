@@ -771,6 +771,11 @@ impl Service {
         Ok(())
     }
 
+    /// The saved devices with their secrets (text mode, ADR 0080).
+    pub(crate) fn saved_devices(&self) -> Vec<SavedDevice> {
+        self.shared.store.devices()
+    }
+
     pub fn connect_device(&self, id: &str) -> Result<(), String> {
         let id: String = id.chars().filter(|c| !c.is_whitespace()).collect();
         let device = self
