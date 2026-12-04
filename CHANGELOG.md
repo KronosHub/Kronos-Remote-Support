@@ -2,6 +2,10 @@
 
 Le note di ogni versione compaiono nell'app, in **Preferenze › Aggiornamenti**, quando la versione è disponibile.
 
+## 2.4.3 — 2026-12-04
+- **Requisito di sistema chiaro sul Mac**: l'app dichiara macOS 14 (Sonoma) come versione minima, quella che la
+  cattura dello schermo richiede. Sui Mac più vecchi macOS lo dice subito invece di lasciarla partire a metà.
+
 ## 2.4.2 — 2026-11-30
 - **Collegarsi a un altro computer dal terminale**: `kronos-remote connect <ID o nome>` apre lo schermo del partner
   nella solita finestra. Chiede la password senza mostrarla (`--personale` per la password personale); per un

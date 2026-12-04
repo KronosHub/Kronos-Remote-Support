@@ -42,6 +42,13 @@ Gli installer sono pubblicati nelle **[release di KronosHub/Kronos-Remote-Suppor
 (macOS Apple Silicon/Intel, Windows `.exe`/`.msi`, Linux `.AppImage`/`.deb`/`.rpm`).
 Dalla 0.6.0 l'app si aggiorna da sola con il pulsante **Aggiornamenti** (pacchetti firmati).
 
+Sistemi supportati:
+- **macOS 14 (Sonoma) o successivo**, Apple Silicon e Intel: la cattura usa ScreenCaptureKit di macOS 14.
+- **Windows 10 o 11 a 64 bit** (su Windows ARM in emulazione), con WebView2: Windows 11 lo ha già, altrimenti
+  l'installer lo scarica.
+- **Linux** con glibc 2.35 e WebKitGTK 4.1 o più recenti (Ubuntu 22.04, Debian 12, Fedora 36 e successive); per
+  essere visti e controllati serve una sessione **Xorg**.
+
 Gli installer non sono ancora firmati:
 - **macOS**: al primo avvio clic destro sull'app → *Apri*.
 - **Windows**: nella schermata SmartScreen → *Ulteriori informazioni* → *Esegui comunque*.
