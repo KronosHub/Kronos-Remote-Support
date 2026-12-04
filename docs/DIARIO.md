@@ -910,4 +910,4 @@
 ## 2026-12-04 — Requisiti minimi di sistema
 - Domanda: dove scaricare l'app e su quali sistemi parte. Trovato che il bundle macOS dichiarava 10.13 (predefinito
   di Tauri) mentre la cattura richiede macOS 14: impostato il minimo a 14.0, requisiti nel README (ADR 0081).
-- Release 2.4.3.
+- Pubblicata la 2.4.3 (checks e release verdi, `latest.json` con 11 piattaforme; minimo 14.0 verificato nei pacchetti Mac).
